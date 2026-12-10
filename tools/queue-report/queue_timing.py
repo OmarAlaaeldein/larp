@@ -5,6 +5,14 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+STAMP = re.compile(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d")
+# Windows PowerShell writes a native program's first stderr line as "<program> : <text>", after
+# putting the text through redirection.
+NATIVE = re.compile(r"^[^:\r\n]{1,260} : (?=(?:\x1b\[[0-9;]*m)?" + STAMP.pattern + r")")
+# The position of the error record PowerShell formats for that first line.
+ERROR_AT = re.compile(r"^At (?:line:\d+|.+:\d+) char:\d+$")
+
 
 def log_encoding(path):
     """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
@@ -12,6 +20,43 @@ def log_encoding(path):
         mark = src.read(2)
     # Both codecs drop the mark, which would otherwise precede the first timestamp.
     return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+
+
+def payload_start(line):
+    """Where the log text starts, past a native program's prefix and any colour codes."""
+    match = NATIVE.match(line)
+    start = match.end() if match else 0
+    while True:
+        match = ANSI.match(line, start)
+        if not match:
+            return start
+        start = match.end()
+
+
+def joined(lines):
+    """The physical lines gathered into the log lines Windows PowerShell broke at the console width.
+
+    PowerShell wraps a native program's stderr at the console width and prefixes its first line with
+    "<program> : ". A physical line without a time is the rest of the one before it. The formatted error
+    record PowerShell ends that first line with is not part of the log text."""
+    current = None
+    for raw in lines:
+        # A byte order mark in the middle of a log, or the replacement character a truncated UTF-16
+        # log ends in, would otherwise land in a time or a histogram number.
+        line = raw.rstrip("\r\n").lstrip("\ufeff").replace("\ufffd", "")
+        start = payload_start(line)
+        if STAMP.match(line, start):
+            if current is not None:
+                yield current
+            current = line[start:]
+        elif current is not None:
+            if ERROR_AT.match(line):
+                yield current
+                current = None
+            else:
+                current += line
+    if current is not None:
+        yield current
 
 
 def bins(text):
@@ -46,7 +91,7 @@ def summarize(lines, start, end):
     }
     sums = dict.fromkeys(labels, 0)
     covered = dict.fromkeys(labels, 0)
-    for raw in lines:
+    for raw in joined(lines):
         line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
         # Each bound against as much of the line as it writes, so a bound's fraction of a second counts.
         if not (start <= line[:len(start)] and line[:len(end)] < end) or "framewaits:" not in line:

@@ -14,6 +14,10 @@ def histogram(n, draws, submits):
             f"draws and dispatches recorded: {draws}; ExecuteCommandLists begun: {submits}")
 
 
+def wrapped(line, width=100):
+    return [line[i:i + width] for i in range(0, len(line), width)]
+
+
 class QueueTests(unittest.TestCase):
     def test_weighted_tail_and_truncated_bins(self):
         tail = "1 " + "0 " * 46 + "3"
@@ -51,6 +55,43 @@ class QueueTests(unittest.TestCase):
     def test_changed_layout(self):
         with self.assertRaises(ValueError):
             summarize([histogram(2, "1 " * 49, "0")], "2026", "2027")
+
+    def test_wrapped_lines_are_joined_and_the_error_record_is_not(self):
+        # Windows PowerShell 5.1 redirection writes a native program's first stderr line as
+        # "larp.exe : <text>", wraps every line at the console width, and formats that first line as an
+        # error record ("At line:1 char:...") before the rest of the output.
+        tail = "1 " + "0 " * 46 + "3"
+        physical = [
+            "larp.exe : \x1b[2m2026-01-01T11:59:59\x1b[0m  INFO larp: build dev, console series-x",
+            "At line:1 char:103",
+            "+ & larp.exe ...",
+            "    + CategoryInfo          : NotSpecified: (2026-01-01T11:59:59:String) [], RemoteException",
+            "    + FullyQualifiedErrorId : NativeCommandError",
+            " ",
+        ]
+        physical += wrapped(histogram(2, tail, tail))
+        # A -File pipeline formats the record after the whole output instead.
+        physical += ["At C:\\Users\\someone\\run.ps1:2 char:1", "+ & larp.exe ..."]
+        result = summarize(physical, "2026", "2027")
+        self.assertEqual(result["histogram_frames"], 2)
+        self.assertEqual(result["approx_pct_submits_from_ms_47"], 75)
+
+    def test_a_byte_order_mark_in_the_middle_does_not_hide_a_line(self):
+        lines = [histogram(2, "1", "1"), "\ufeff" + histogram(3, "1", "1")]
+        self.assertEqual(summarize(lines, "2026", "2027")["histogram_frames"], 5)
+
+    def test_cli_reads_a_truncated_utf16_log(self):
+        # Cutting the last UTF-16 code unit leaves a replacement character inside the last number.
+        text = histogram(2, "1", "3") + "\r\n"
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_bytes(b"\xff\xfe" + text.encode("utf-16-le")[:-3])
+            result = subprocess.run(
+                [sys.executable, queue_timing.__file__, log, "2026-01-01T00:00:00", "2026-01-02T00:00:00"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["histogram_frames"], 2)
 
     def test_cli_reads_a_log_whatever_its_byte_order_mark(self):
         # The launchers log through Windows PowerShell's Tee-Object, which writes UTF-16 LE with a mark.
